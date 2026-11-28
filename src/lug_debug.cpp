@@ -345,6 +345,10 @@ std::size_t DisassembleInstruction(Chunk& chunk, std::size_t offset, bool isShor
         case OpCode::CALL: {
             return byteInstruction("OP_CALL", chunk, offset, isShort);
         }
+        
+        case OpCode::TAIL_CALL: {
+            return byteInstruction("OP_TAIL_CALL", chunk, offset, isShort);
+        }
 
         case OpCode::CALL_SHARED: {
             return sharedInstruction("OP_CALL_SHARED", chunk, offset, isShort);

@@ -53,7 +53,9 @@
     OPCODE(CLOSE_UPVALUE)           \
                                     \
     OPCODE(CALL)                    \
+    OPCODE(TAIL_CALL)               \
     OPCODE(CALL_SHARED)             \
+    OPCODE(TAIL_CALL_SHARED)        \
     OPCODE(SELF)                    \
     OPCODE(CLOSURE)                 \
                                     \

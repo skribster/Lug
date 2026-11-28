@@ -541,7 +541,7 @@ inline void VMCore::PushFrame(ObjClosure* closure, std::uint8_t argCount, std::u
 }
 
 
-NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
+CallSetup VMCore::ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
     const ObjFunction::Arguments& parameters = closure->function->parameters;
 
     // Check arity ------------------------------
@@ -621,7 +621,7 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
     if (parameters.variadic && numVarargs == 0) numOmitted++;
 
     const Vector<std::size_t>& defaults = closure->function->defaults;
-    int startOffset = 0;
+    std::size_t startOffset = 0;
 
     /*
         The start offset of the function is determined by how many parameters
@@ -640,11 +640,16 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
         * --------- MARK DEFAULT (4 END)
         ... (rest of the function)
 
-        Then, we can choose a starting offset, and when that function starts and
+        This means that for as many we have omitted, there are that many default
+        markers, plus one to mark the end. If we can emit a max of four
+        arguments in the function, we'll have five default markers in the bytecode.
+
+        We can choose a starting offset, and when that function starts and
         goes through the prebody, those missing values will be filled in on the
         stack.
      */
     if (defaults.Count() > 0) {
+        LUG_ASSERT(static_cast<std::size_t>(numOmitted) + 1 > defaults.Count(), "invalid default arg table");
         startOffset = defaults[defaults.Count() - numOmitted - 1];
     }
 
@@ -665,6 +670,17 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
          */
         argCount = argCount - numVarargs + 1;
     }
+
+    return CallSetup{ argCount, startOffset };
+}
+
+
+NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
+    CallSetup setup = ValidateArgs(closure, argCount, sharedMask);
+    
+    argCount = setup.newArgc;
+    std::size_t bytecodeOffset = setup.bytecodeOffset;
+
     /*
         The -1 is to account for stack slot zero, which we use
         to hold the function object on the stack.
@@ -677,7 +693,7 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
          GET_LOCAL(1) would now correctly get "required".
      */
     Value* slots = stack.top - argCount - 1;
-    stack.AddFrame(closure, slots, startOffset);
+    stack.AddFrame(closure, slots, bytecodeOffset);
 }
 
 
@@ -1484,6 +1500,87 @@ void VMCore::Run() {
             
             DISPATCH();
         }
+
+        CASE(TAIL_CALL): {
+            /* 
+                Tail call optimization!
+                Say we have two functions, A and B, where the nested function B
+                is part of function A...
+
+                box A <- function(x, y)
+                    return B(1, 2)
+                end
+
+                and the stack currently looks like this at `return A()`:
+                [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                              <fn A> Call Frame
+                                                  ^^^^^^    ^^^^^^
+                                                  closure    args
+
+                What we can realize is that instead of adding a new call frame
+                for B, what we can do is just overwrite the local variables for
+                A's call frame with B's variables.
+                
+                The stack, after tail call optimization will look like this:
+
+                [ <script> ][ <fn B> ][ 1 ][ 2 ]
+                              ^^^^^^^^^^^^^^^^
+                            technically <fn A>'s call frame, but we replaced
+                            everything with <fn B>'s args and closure
+            */ 
+
+
+            std::uint8_t argCount = READ_BYTE();
+            Value callee = stack.Peek(argCount); 
+            
+            if (!callee.Is<ObjClosure>()) {
+                CALL_VALUE(callee, argCount);
+                DISPATCH();
+            }
+
+            ObjClosure* closure = callee.As<ObjClosure>();
+            if (closure->function->parameters.simple) {
+                
+                /*
+                    Say we have this stack:
+                    [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^ stack.top
+                                Function A's call stack
+                                                    ^^^^^^^^^^^^^^^^^^^^
+                                                    Function B's setup
+
+                    Let's replace the first values of Function A's call
+                    stack with a copy of function B's.
+                    [ <script> ][ <fn B> ][ 1 ][ 2 ][ <fn B> ][ 1 ][ 2 ]
+                                                                        ^^^ stack.Top
+                    
+                    Then, rewind stack.top.
+                    [ <script> ][ <fn B> ][ 1 ][ 2 ]
+                                                    ^^^ stack.Top
+                */
+
+                for (int i = 0; i <= argCount; i++) {
+                    frame->slots[i] = stack.Peek(argCount - i);
+                }
+
+                stack.top = frame->slots + argCount + 1;
+                frame->closure = closure;
+                frame->ip = closure->function->chunk.bytecode.Data();
+                REFRESH_FRAME();
+                DISPATCH();
+            } 
+
+            CALL_VALUE(callee, argCount);
+            DISPATCH();
+        }
+        
+        CASE(TAIL_CALL_SHARED): {
+
+
+            DISPATCH();
+        }
+
         
         CASE(CALL_SHARED): {
             std::uint8_t argCount = READ_BYTE();

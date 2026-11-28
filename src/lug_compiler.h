@@ -211,6 +211,7 @@ private:
 
     void Expression();
     bool StoredExpression();
+    void TailcallExpression();
     void MarkGetter();
 
     void GroupingExpr(bool canAssign);

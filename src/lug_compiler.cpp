@@ -1113,14 +1113,15 @@ void Compiler::ContinueStatement() {
 void Compiler::ReturnStatement() {
     if (currentUnit->type == FunctionType::SCRIPT) {
         if (parser.IsAtEnd()) parser.Error("top-level module return statement must return a value");
-        Expression();
+        TailcallExpression();
         EmitByte(OpCode::RETURN);
 
         return;
     }
 
     if (!parser.Check(TokenType::END, TokenType::ELSEIF, TokenType::ELSE)) {
-        Expression();
+        TailcallExpression();
+
         EmitByte(OpCode::RETURN);
     } else {
         EmitReturn();
@@ -1267,6 +1268,25 @@ bool Compiler::StoredExpression() {
 
     lastGetExpr = SIZE_MAX;
     return shared;
+}
+
+
+/**
+ * Parses an expression in which we want to apply tailcall optimization
+ * to. That is, if the last byte emitted is an OP_CALL, we'll replace it
+ * with an OP_TAIL_CALL. 
+ */
+void Compiler::TailcallExpression() {
+    Expression();
+    auto& bytecode = currentUnit->function->chunk.bytecode;
+    std::uint8_t& lastByte = bytecode[bytecode.Count() - 2];
+
+    /*
+        Tailcall optimization! In the VMCore side, instead of adding a new 
+        stack frame for function returns that directly return a function 
+        call, we can just reuse the old stack frame.
+    */
+    if (lastByte == OpCode::CALL) lastByte = OpCode::TAIL_CALL;
 }
 
 

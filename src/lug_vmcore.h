@@ -18,9 +18,26 @@ namespace Lug {
 class VMCore;
 
 struct CallFrame {
+    // The closure the call frame is attached to.
     ObjClosure* closure{ nullptr };
+
+    // The instruction pointer of the call frame, or where it's currently
+    // at in the bytecode chunk.
     std::uint8_t* ip{ nullptr };
+    
+    // A pointer to the stack. It points to the first slot part of the
+    // call frame, which is usually where the closure is stored. Then what 
+    // follows are the local variables. It kind of goes like this:
+    // [ ObjClosure ][ local 1 ] [ local 2 ][ local 3 ][ local 4 ]
+    //   ^^^^^^^^^^
+    // i point here!!
     Value* slots{ nullptr };
+};
+
+
+struct CallSetup {
+    std::uint8_t newArgc;
+    std::size_t bytecodeOffset;
 };
 
 
@@ -122,6 +139,7 @@ public:
 
     // Function methods -------------------------
 
+    CallSetup ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
     void PushFrame(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
     NO_INLINE void PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
     
