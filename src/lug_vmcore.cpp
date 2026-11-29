@@ -10,6 +10,7 @@
 #include "lug_memory.h"
 #include "lug_stdlib.h"
 #include "lug_filesys.h"
+#include "lug_linkedlist.h"
 #include <iostream>
 
 namespace fs = std::filesystem;
@@ -80,12 +81,8 @@ VMCore::VMCore(VMConfig config)
 }
 
 VMCore::~VMCore() {
-    for (
-        Handle* handle = handles; 
-        handle != nullptr; 
-        handle = handle->next
-    ) {
-        handle->vm = nullptr;
+    for (auto& handle : handles) {
+        handle.vm = nullptr;
     }
 }
 
@@ -446,24 +443,16 @@ void VMCore::MarkRoots() {
         VM can directly reach. Let's traverse the linked list and
         mark each one.
     */
-    for (
-        ObjUpvalue* upvalue = openUpvalues; 
-        upvalue != nullptr; 
-        upvalue = upvalue->next
-    ) {
-        gc.MarkObject(upvalue);
+    for (ObjUpvalue& upvalue : openUpvalues) {
+        gc.MarkObject(&upvalue);
     }
 
     /*
         We also want to mark all the handles so that the user of the
         API doesn't get a dangling reference to a Lug object.
     */
-    for (
-        Handle* handle = handles; 
-        handle != nullptr; 
-        handle = handle->next
-    ) {
-        gc.MarkValue(handle->value);
+    for (auto& handle : handles) {
+        gc.MarkValue(handle.value);
     }
 
 
@@ -481,18 +470,18 @@ void VMCore::MarkRoots() {
  * collected by the GC.
  */
 Handle* VMCore::MakeHandle(Value value) {
-    Handle* newHandle = new Handle{ value, this, nullptr, handles };    
-   
-    // Push the new handle to the front of the linked list
-    if (handles) handles->previous = newHandle;
-    handles = newHandle;
+    Handle* newHandle = new Handle(value, this);
+    handles.PushFront(*newHandle);
 
     return newHandle;
 }
 
 
+/**
+ * Makes a shared pointer to a VM handle.
+ */
 std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
-    return std::shared_ptr<Handle>(MakeHandle(value), [](Handle* handle) {
+    auto deleter = [](Handle* handle) {
         // If the VM is still alive when we're accessing the handle,
         // we should unlink it from the handle linked list.
         if (handle->vm) {
@@ -504,7 +493,9 @@ std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
         else {
             delete handle;
         }
-    });
+    };
+
+    return std::shared_ptr<Handle>(MakeHandle(value), deleter);
 }
 
 
@@ -513,16 +504,7 @@ std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
  * the GC collect the value.
  */
 void VMCore::ReleaseHandle(Handle* handle) {
-    if (handle->previous) {
-        handle->previous->next = handle->next;
-    } else {
-        handles = handle->next;
-    }
-
-    if (handle->next) {
-        handle->next->previous = handle->previous;
-    }
-
+    handles.Remove(*handle);
     delete handle;
 }
 
@@ -787,36 +769,75 @@ void VMCore::Call(ObjClosure* closure, std::uint8_t argCount, std::uint8_t share
 
 
 ObjUpvalue* VMCore::CaptureUpvalue(Value* local) {
-    ObjUpvalue* previousUpvalue = nullptr;
-    ObjUpvalue* upvalue = openUpvalues;
+    // ObjUpvalue* previousUpvalue = nullptr;
+    // ObjUpvalue* upvalue = openUpvalues;
 
-    while (upvalue != nullptr && upvalue->location > local) {
-        previousUpvalue = upvalue;
-        upvalue = upvalue->next;
+    // // Check if the upvalue already exists in the list.
+    // while (upvalue != nullptr && upvalue->location > local) {
+    //     previousUpvalue = upvalue;
+    //     upvalue = upvalue->next;
+    // }
+    
+    // if (upvalue != nullptr && upvalue->location == local) {
+    //     return upvalue;
+    // }    
+        
+    // // Create a new upvalue.
+    // ObjUpvalue* createdUpvalue = ObjUpvalue::New(*this, local);
+    // createdUpvalue->next = upvalue;
+    // if (previousUpvalue == nullptr) {
+    //     openUpvalues = createdUpvalue;
+    // } else {
+    //     previousUpvalue->next = createdUpvalue;
+    // }
+
+    /*
+        Starting from the head, we're going to iterate over the
+        upvalue linked list for two reasons:
+        * Check and see if there's already an upvalue that shares
+          our local
+        * Get the last upvalue whose location is either equal or
+          before our local's location on the stack.
+    */
+    ObjUpvalue* lastUpvalue = nullptr;
+    for (auto it = openUpvalues.begin(); it != openUpvalues.end(); ++it) {
+        ObjUpvalue& upvalue = *it;
+        /*
+            We can exit the loop early when we find an upvalue whose We found an upvalue 
+            whose local slot is below the one we’re looking for. Since the list is sorted, 
+            that means we’ve gone past the slot we are closing over, and thus there must 
+            not be an existing upvalue for it.
+        */
+        if (upvalue.location < local) break;
+        if (upvalue.location == local) return &upvalue;
+        lastUpvalue = &upvalue;
     }
 
-    if (upvalue != nullptr && upvalue->location == local) {
-        return upvalue;
-    }
-
+    // We will insert a new upvalue right after the last upvalue, if it exists.
+    // This is to keep the openUpvalues list ordered in location order.
     ObjUpvalue* createdUpvalue = ObjUpvalue::New(*this, local);
-    createdUpvalue->next = upvalue;
-    if (previousUpvalue == nullptr) {
-        openUpvalues = createdUpvalue;
-    } else {
-        previousUpvalue->next = createdUpvalue;
-    }
+    if (lastUpvalue) openUpvalues.InsertAfter(*lastUpvalue, *createdUpvalue);
+    else openUpvalues.PushFront(*createdUpvalue);
 
     return createdUpvalue;
 }
 
 
+/**
+ * This function will close any open upvalue it can find that 
+ * points to that given slot or any slot above it on the stack.
+ */
 void VMCore::CloseUpvalues(Value* last) {
-    while (openUpvalues != nullptr && openUpvalues->location >= last) {
-        ObjUpvalue* upvalue = openUpvalues;
-        upvalue->closed = *upvalue->location;
-        upvalue->location = &upvalue->closed;
-        openUpvalues = upvalue->next;
+    auto iterator = openUpvalues.begin();
+    while (iterator != openUpvalues.end()) {
+        ObjUpvalue& upvalue = *iterator;
+        ++iterator;
+
+        if (upvalue.location >= last) {
+            upvalue.closed = *upvalue.location;
+            upvalue.location = &upvalue.closed;
+            openUpvalues.Remove(upvalue);
+        }
     }
 }
 
@@ -1530,7 +1551,6 @@ void VMCore::Run() {
                             everything with <fn B>'s args and closure
             */ 
 
-
             std::uint8_t argCount = READ_BYTE();
             Value callee = stack.Peek(argCount); 
             
@@ -1539,37 +1559,42 @@ void VMCore::Run() {
                 DISPATCH();
             }
 
-            ObjClosure* closure = callee.As<ObjClosure>();
-            if (closure->function->parameters.simple) {
+            // ObjClosure* closure = callee.As<ObjClosure>();
+            // if (closure->function->parameters.simple) {
                 
-                /*
-                    Say we have this stack:
-                    [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
-                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^ stack.top
-                                Function A's call stack
-                                                    ^^^^^^^^^^^^^^^^^^^^
-                                                    Function B's setup
+            //     /*
+            //         Say we have this stack:
+            //         [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
+            //                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^ stack.top
+            //                     Function A's call stack
+            //                                         ^^^^^^^^^^^^^^^^^^^^
+            //                                         Function B's setup
 
-                    Let's replace the first values of Function A's call
-                    stack with a copy of function B's.
-                    [ <script> ][ <fn B> ][ 1 ][ 2 ][ <fn B> ][ 1 ][ 2 ]
-                                                                        ^^^ stack.Top
+            //         Let's replace the first values of Function A's call
+            //         stack with a copy of function B's.
+            //         [ <script> ][ <fn B> ][ 1 ][ 2 ][ <fn B> ][ 1 ][ 2 ]
+            //                                                             ^^^ stack.Top
                     
-                    Then, rewind stack.top.
-                    [ <script> ][ <fn B> ][ 1 ][ 2 ]
-                                                    ^^^ stack.Top
-                */
+            //         Then, rewind stack.top.
+            //         [ <script> ][ <fn B> ][ 1 ][ 2 ]
+            //                                         ^^^ stack.Top
+            //     */
 
-                for (int i = 0; i <= argCount; i++) {
-                    frame->slots[i] = stack.Peek(argCount - i);
-                }
+            //     for (int i = 0; i <= argCount; i++) {
+            //         frame->slots[i] = stack.Peek(argCount - i);
+            //     }
 
-                stack.top = frame->slots + argCount + 1;
-                frame->closure = closure;
-                frame->ip = closure->function->chunk.bytecode.Data();
-                REFRESH_FRAME();
-                DISPATCH();
-            } 
+            //     stack.top = frame->slots + argCount + 1;
+            //     frame->closure = closure;
+            //     frame->ip = closure->function->chunk.bytecode.Data();
+            //     REFRESH_FRAME();
+            //     DISPATCH();
+            // } 
+
+            ObjClosure* closure = callee.As<ObjClosure>();
+            CallSetup setup = ValidateArgs(closure, argCount);
+
+            CloseUpvalues(frame->slots);
 
             CALL_VALUE(callee, argCount);
             DISPATCH();

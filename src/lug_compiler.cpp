@@ -1121,7 +1121,6 @@ void Compiler::ReturnStatement() {
 
     if (!parser.Check(TokenType::END, TokenType::ELSEIF, TokenType::ELSE)) {
         TailcallExpression();
-
         EmitByte(OpCode::RETURN);
     } else {
         EmitReturn();
@@ -1287,6 +1286,7 @@ void Compiler::TailcallExpression() {
         call, we can just reuse the old stack frame.
     */
     if (lastByte == OpCode::CALL) lastByte = OpCode::TAIL_CALL;
+    else if (lastByte == OpCode::CALL_SHARED) lastByte = OpCode::TAIL_CALL_SHARED;
 }
 
 

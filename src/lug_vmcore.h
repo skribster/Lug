@@ -41,12 +41,11 @@ struct CallSetup {
 };
 
 
-struct Handle {
-    Value value;
+struct Handle : LinkedNode {
+    Handle(Value value, VMCore* vm) : value(value), vm(vm) {}
     
+    Value value;
     VMCore* vm{ nullptr };
-    Handle* previous { nullptr };
-    Handle* next{ nullptr };
 };
 
 
@@ -139,9 +138,9 @@ public:
 
     // Function methods -------------------------
 
-    CallSetup ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
-    void PushFrame(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
-    NO_INLINE void PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
+    CallSetup ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
+    void PushFrame(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
+    NO_INLINE void PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
     
     bool CallValue(Value value, std::uint8_t argCount, std::uint8_t shared = 0);
     bool CallDunder(Value dunder, std::initializer_list<Value> args, std::uint8_t shared = 0);
@@ -187,8 +186,8 @@ private:
     Error memoryError;
     
     std::uint64_t globalEpoch{ 0 };
-    ObjUpvalue* openUpvalues{ nullptr };
-    Handle* handles{ nullptr };
+    LinkedList<ObjUpvalue> openUpvalues;
+    LinkedList<Handle> handles;
     
     friend class VM;
 };

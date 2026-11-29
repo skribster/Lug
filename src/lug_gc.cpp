@@ -101,8 +101,7 @@ void GC::MarkVector(Vector<Value>& vector) {
 
 
 void GC::AddObject(Obj* obj) {
-    obj->next = objects;
-    objects = obj;
+    objects.PushFront(*obj);
 }
 
 // Trace methods -----------------------------------
@@ -136,6 +135,9 @@ void GC::BlackenObject(Obj* obj) {
 
 // Free methods -----------------------------------
 
+/**
+ * Frees a given object.
+ */
 void GC::FreeObject(Obj* obj) {
 #if LUG_DEBUG_LOG_GC
     std::printf("%p free '%s' ", static_cast<void*>(obj), Obj::StringType(obj->Type()));
@@ -159,57 +161,45 @@ void GC::FreeObject(Obj* obj) {
 }
 
 
+/**
+ * This function frees all objects
+ * no matter their color.
+ */
 void GC::FreeObjects() {
-    Obj* object = objects;
-    while (object != nullptr) {
-        Obj* next = object->next;
-        FreeObject(object);
-        object = next;
+    auto it = objects.begin();
+    while (it != objects.end()) {
+        Obj& object = *it;
+        ++it;
+
+        objects.Remove(object);
+        FreeObject(&object);
     }
 
     std::free(grayStack);
 }
 
 
+/**
+ * This function sweeps all white objects.
+ */
 void GC::Sweep() {
-    Obj* previous = nullptr;
-    Obj* object = objects;
+    auto it = objects.begin();
+    while (it != objects.end()) {
+        Obj& object = *it;
+        ++it;
 
-    while (object != nullptr) {
         // We don't sweep any object that
         // is marked (black in this case)
-        if (object->isMarked) {
-            // Set the marked flag back to false
-            // to prepare it for the next collection
-            // cycle.
-            object->isMarked = false;
-
-            previous = object;
-            object = object->next;
+        if (object.isMarked) {
+            object.isMarked = false;
             continue;
         }
 
         // When an object is white, we first
         // unlink it from the object list,
         // and free it.
-        Obj* white = object;
-        object = object->next;
-        
-        // Unlink the object. Set the previous's
-        // object to the object right after the 
-        // white object.
-        if (previous != nullptr) {
-            previous->next = object;
-        } 
-
-        // If there is no previous,
-        // just set the start of the linked list
-        // to the object.
-        else {
-            objects = object;
-        }
-
-        FreeObject(white);
+        objects.Remove(object);
+        FreeObject(&object);
     }
 }
 

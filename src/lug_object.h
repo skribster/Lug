@@ -8,6 +8,7 @@
 #include "lug_table.h"
 #include "lug_memory.h"
 #include "lug.hpp"
+#include "lug_linkedlist.h"
 
 namespace Lug {
 
@@ -48,7 +49,7 @@ enum class ObjType {
  * | obj* ----------------> [ points to some Obj* in memory, ]
  *                          [ heap allocated first           ]
  */
-struct Obj {
+struct Obj : LinkedNode {
     Obj(VMCore& vm, ObjType type) : vm(vm), type(type) {}
     virtual ~Obj() = default;
     virtual void Print();
@@ -196,7 +197,9 @@ struct ObjUpvalue : Obj {
     // to the actual variable,not a copy.
     Value* location{ nullptr };
     Value closed{ Value::Nil() };
-    ObjUpvalue* next{ nullptr };
+
+    // ObjUpvalue* next{ nullptr };
+    // ObjUpvalue* previous{ nullptr };
 
     static ObjUpvalue* New(VMCore& vm, Value* slot);
 };
