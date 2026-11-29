@@ -747,6 +747,9 @@ bool VMCore::CallValue(Value value, std::uint8_t argCount, std::uint8_t shared) 
 }
 
 
+/**
+ * Calls a special dunder value with the given arguments and shared mask.
+ */
 bool VMCore::CallDunder(Value dunder, std::initializer_list<Value> args, std::uint8_t shared) {
     stack.Push(dunder);
     for (const Value& arg : args) {
@@ -768,29 +771,12 @@ void VMCore::Call(ObjClosure* closure, std::uint8_t argCount, std::uint8_t share
 }
 
 
+/**
+ * Captures a local outside of a function as an `upvalue`.
+ * This function will create a new ObjUpvalue and add it
+ * to the openUpvalues linked list.
+ */
 ObjUpvalue* VMCore::CaptureUpvalue(Value* local) {
-    // ObjUpvalue* previousUpvalue = nullptr;
-    // ObjUpvalue* upvalue = openUpvalues;
-
-    // // Check if the upvalue already exists in the list.
-    // while (upvalue != nullptr && upvalue->location > local) {
-    //     previousUpvalue = upvalue;
-    //     upvalue = upvalue->next;
-    // }
-    
-    // if (upvalue != nullptr && upvalue->location == local) {
-    //     return upvalue;
-    // }    
-        
-    // // Create a new upvalue.
-    // ObjUpvalue* createdUpvalue = ObjUpvalue::New(*this, local);
-    // createdUpvalue->next = upvalue;
-    // if (previousUpvalue == nullptr) {
-    //     openUpvalues = createdUpvalue;
-    // } else {
-    //     previousUpvalue->next = createdUpvalue;
-    // }
-
     /*
         Starting from the head, we're going to iterate over the
         upvalue linked list for two reasons:
@@ -800,8 +786,7 @@ ObjUpvalue* VMCore::CaptureUpvalue(Value* local) {
           before our local's location on the stack.
     */
     ObjUpvalue* lastUpvalue = nullptr;
-    for (auto it = openUpvalues.begin(); it != openUpvalues.end(); ++it) {
-        ObjUpvalue& upvalue = *it;
+    for (auto& upvalue : openUpvalues) {
         /*
             We can exit the loop early when we find an upvalue whose We found an upvalue 
             whose local slot is below the one we’re looking for. Since the list is sorted, 
@@ -809,7 +794,12 @@ ObjUpvalue* VMCore::CaptureUpvalue(Value* local) {
             not be an existing upvalue for it.
         */
         if (upvalue.location < local) break;
+
+        // Instead of creating a new upvalue, if we find an upvalue that already has our
+        // local, we just use that instead.
         if (upvalue.location == local) return &upvalue;
+
+        // Otherwise, let's set the last upvalue.
         lastUpvalue = &upvalue;
     }
 
@@ -935,6 +925,28 @@ void VMCore::Run() {
         if (CallDunder(__VA_ARGS__)) REFRESH_FRAME();                                   \
     } while (false)
 
+    #define CALL_TAIL(callee, argCount, shared)                                         \
+    do {                                                                                \
+        if (!callee.Is<ObjClosure>()) {                                                 \
+            CALL_VALUE(callee, argCount);                                               \
+            DISPATCH();                                                                 \
+        }                                                                               \
+                                                                                        \
+        ObjClosure* closure = callee.As<ObjClosure>();                                  \
+        CallSetup setup = ValidateArgs(closure, argCount, shared);                      \
+        argCount = setup.newArgc;                                                       \
+                                                                                        \
+        CloseUpvalues(frame->slots);                                                    \
+        frame->closure = closure;                                                       \
+                                                                                        \
+        for (int i = 0; i <= argCount; i++) {                                           \
+            frame->slots[i] = stack.Peek(argCount - i);                                 \
+        }                                                                               \
+                                                                                        \
+        stack.top = frame->slots + argCount + 1;                                        \
+        frame->ip = closure->function->chunk.bytecode.Data() + setup.bytecodeOffset;    \
+        module = frame->closure->module;                                                \
+    } while (false)
 
     // Dispatch table shenanigans -------------------
 #if LUG_DEBUG_TRACE_EXECUTION
@@ -1554,54 +1566,17 @@ void VMCore::Run() {
             std::uint8_t argCount = READ_BYTE();
             Value callee = stack.Peek(argCount); 
             
-            if (!callee.Is<ObjClosure>()) {
-                CALL_VALUE(callee, argCount);
-                DISPATCH();
-            }
+            CALL_TAIL(callee, argCount, 0);
 
-            // ObjClosure* closure = callee.As<ObjClosure>();
-            // if (closure->function->parameters.simple) {
-                
-            //     /*
-            //         Say we have this stack:
-            //         [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
-            //                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^ stack.top
-            //                     Function A's call stack
-            //                                         ^^^^^^^^^^^^^^^^^^^^
-            //                                         Function B's setup
-
-            //         Let's replace the first values of Function A's call
-            //         stack with a copy of function B's.
-            //         [ <script> ][ <fn B> ][ 1 ][ 2 ][ <fn B> ][ 1 ][ 2 ]
-            //                                                             ^^^ stack.Top
-                    
-            //         Then, rewind stack.top.
-            //         [ <script> ][ <fn B> ][ 1 ][ 2 ]
-            //                                         ^^^ stack.Top
-            //     */
-
-            //     for (int i = 0; i <= argCount; i++) {
-            //         frame->slots[i] = stack.Peek(argCount - i);
-            //     }
-
-            //     stack.top = frame->slots + argCount + 1;
-            //     frame->closure = closure;
-            //     frame->ip = closure->function->chunk.bytecode.Data();
-            //     REFRESH_FRAME();
-            //     DISPATCH();
-            // } 
-
-            ObjClosure* closure = callee.As<ObjClosure>();
-            CallSetup setup = ValidateArgs(closure, argCount);
-
-            CloseUpvalues(frame->slots);
-
-            CALL_VALUE(callee, argCount);
             DISPATCH();
         }
         
         CASE(TAIL_CALL_SHARED): {
-
+            std::uint8_t argCount = READ_BYTE();
+            std::uint8_t sharedMask = READ_BYTE();
+            Value callee = stack.Peek(argCount); 
+            
+            CALL_TAIL(callee, argCount, sharedMask);
 
             DISPATCH();
         }
@@ -1610,8 +1585,9 @@ void VMCore::Run() {
         CASE(CALL_SHARED): {
             std::uint8_t argCount = READ_BYTE();
             std::uint8_t shared = READ_BYTE();
+            Value& callee = stack.Peek(argCount);
 
-            CALL_VALUE(stack.Peek(argCount), argCount, shared);
+            CALL_VALUE(callee, argCount, shared);
             
             DISPATCH();
         }
@@ -2023,6 +1999,8 @@ void VMCore::Run() {
 
     #undef REFRESH_FRAME
     #undef CALL_VALUE
+    #undef CALL_DUNDER
+    #undef CALL_TAIL
 
     #undef BINARY_OP
 }

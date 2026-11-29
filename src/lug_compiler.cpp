@@ -1278,7 +1278,16 @@ bool Compiler::StoredExpression() {
 void Compiler::TailcallExpression() {
     Expression();
     auto& bytecode = currentUnit->function->chunk.bytecode;
+
+    // At this point, we know that if the last byte in the bytecode stream
+    // is a call opcode, we know that the last expression parsed was a function
+    // call. It's time for tailcall optimization!
     std::uint8_t& lastByte = bytecode[bytecode.Count() - 2];
+
+    // OP_CALL_SHARED is followed after with its shared mask. In this case,
+    // the second-to-last byte in the bytecode stream is a CALL_SHARED instruction.
+    // i.e. OP_CALL_SHARED 00100111
+    std::uint8_t& secondLastByte = bytecode[bytecode.Count() - 3];
 
     /*
         Tailcall optimization! In the VMCore side, instead of adding a new 
@@ -1286,7 +1295,7 @@ void Compiler::TailcallExpression() {
         call, we can just reuse the old stack frame.
     */
     if (lastByte == OpCode::CALL) lastByte = OpCode::TAIL_CALL;
-    else if (lastByte == OpCode::CALL_SHARED) lastByte = OpCode::TAIL_CALL_SHARED;
+    else if (secondLastByte == OpCode::CALL_SHARED) secondLastByte = OpCode::TAIL_CALL_SHARED;
 }
 
 
@@ -1332,7 +1341,6 @@ void Compiler::CallExpr(bool canAssign) {
         EmitBytes(OpCode::CALL_SHARED, arguments.arity);
         EmitByte(arguments.shared);
     }
-    
     
     isValidExprStmt = true;
 }

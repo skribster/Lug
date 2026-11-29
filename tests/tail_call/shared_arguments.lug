@@ -1,0 +1,9 @@
+box countUp <- function(shared state, remaining)
+    if remaining = 0 then return state[0] end
+    state[0] <- state[0] + 1
+    return countUp(share state, remaining - 1)
+end
+
+box state <- [0]
+print(countUp(share state, 100000))
+print(state[0])
