@@ -1,0 +1,18 @@
+box test <- function(n, get_val)
+    if n <= 0 then
+        return get_val()
+    end
+
+    // 'secret' lives on the current stack frame.
+    // The closure 'next_getter' captures it as an open upvalue
+    box secret <- n
+    box nextGetter <- function()
+        return secret
+    end
+
+    // This should close any open upvalue but still retain it
+    return test(n - 1, nextGetter)
+end
+
+// expect: 1 
+print(test(100000, function() return 0 end))

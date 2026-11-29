@@ -4,6 +4,7 @@
 #include "lug_object.h"
 #include "lug_table.h"
 #include "lug_vector.h"
+#include "lug_linkedlist.h"
 
 namespace Lug { 
 
@@ -30,7 +31,7 @@ public:
     std::size_t nextGC{ 1024 * 1024 };
     static constexpr std::size_t HEAP_GROW_FACTOR{ 2 };
     
-    Obj* objects{ nullptr };
+    LinkedList<Obj> objects;
 
     Obj** grayStack{ nullptr };
     std::size_t grayCapacity{ 0 };

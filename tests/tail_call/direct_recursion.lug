@@ -1,0 +1,6 @@
+box countUp <- function(remaining, total)
+    if remaining = 0 then return total end
+    return countUp(remaining - 1, total + 1)
+end
+
+print(countUp(100000, 0)) // expect: 100000

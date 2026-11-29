@@ -406,7 +406,6 @@ void ObjModule::Blacken(GC& gc) {
 ObjUpvalue* ObjUpvalue::New(VMCore& vm, Value* slot) {
     ObjUpvalue* upvalue = AllocateObject<ObjUpvalue>(vm);
     upvalue->location = slot;
-    // No need to calculate hash for upvalues.
 
     return upvalue;
 }

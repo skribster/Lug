@@ -18,18 +18,34 @@ namespace Lug {
 class VMCore;
 
 struct CallFrame {
+    // The closure the call frame is attached to.
     ObjClosure* closure{ nullptr };
+
+    // The instruction pointer of the call frame, or where it's currently
+    // at in the bytecode chunk.
     std::uint8_t* ip{ nullptr };
+    
+    // A pointer to the stack. It points to the first slot part of the
+    // call frame, which is usually where the closure is stored. Then what 
+    // follows are the local variables. It kind of goes like this:
+    // [ ObjClosure ][ local 1 ] [ local 2 ][ local 3 ][ local 4 ]
+    //   ^^^^^^^^^^
+    // i point here!!
     Value* slots{ nullptr };
 };
 
 
-struct Handle {
-    Value value;
+struct CallSetup {
+    std::uint8_t newArgc;
+    std::size_t bytecodeOffset;
+};
+
+
+struct Handle : LinkedNode {
+    Handle(Value value, VMCore* vm) : value(value), vm(vm) {}
     
+    Value value;
     VMCore* vm{ nullptr };
-    Handle* previous { nullptr };
-    Handle* next{ nullptr };
 };
 
 
@@ -122,8 +138,9 @@ public:
 
     // Function methods -------------------------
 
-    void PushFrame(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
-    NO_INLINE void PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared);
+    CallSetup ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
+    void PushFrame(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
+    NO_INLINE void PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t shared = 0);
     
     bool CallValue(Value value, std::uint8_t argCount, std::uint8_t shared = 0);
     bool CallDunder(Value dunder, std::initializer_list<Value> args, std::uint8_t shared = 0);
@@ -169,8 +186,8 @@ private:
     Error memoryError;
     
     std::uint64_t globalEpoch{ 0 };
-    ObjUpvalue* openUpvalues{ nullptr };
-    Handle* handles{ nullptr };
+    LinkedList<ObjUpvalue> openUpvalues;
+    LinkedList<Handle> handles;
     
     friend class VM;
 };

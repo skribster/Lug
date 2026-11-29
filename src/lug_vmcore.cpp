@@ -10,6 +10,7 @@
 #include "lug_memory.h"
 #include "lug_stdlib.h"
 #include "lug_filesys.h"
+#include "lug_linkedlist.h"
 #include <iostream>
 
 namespace fs = std::filesystem;
@@ -80,12 +81,8 @@ VMCore::VMCore(VMConfig config)
 }
 
 VMCore::~VMCore() {
-    for (
-        Handle* handle = handles; 
-        handle != nullptr; 
-        handle = handle->next
-    ) {
-        handle->vm = nullptr;
+    for (auto& handle : handles) {
+        handle.vm = nullptr;
     }
 }
 
@@ -446,24 +443,16 @@ void VMCore::MarkRoots() {
         VM can directly reach. Let's traverse the linked list and
         mark each one.
     */
-    for (
-        ObjUpvalue* upvalue = openUpvalues; 
-        upvalue != nullptr; 
-        upvalue = upvalue->next
-    ) {
-        gc.MarkObject(upvalue);
+    for (ObjUpvalue& upvalue : openUpvalues) {
+        gc.MarkObject(&upvalue);
     }
 
     /*
         We also want to mark all the handles so that the user of the
         API doesn't get a dangling reference to a Lug object.
     */
-    for (
-        Handle* handle = handles; 
-        handle != nullptr; 
-        handle = handle->next
-    ) {
-        gc.MarkValue(handle->value);
+    for (auto& handle : handles) {
+        gc.MarkValue(handle.value);
     }
 
 
@@ -481,18 +470,18 @@ void VMCore::MarkRoots() {
  * collected by the GC.
  */
 Handle* VMCore::MakeHandle(Value value) {
-    Handle* newHandle = new Handle{ value, this, nullptr, handles };    
-   
-    // Push the new handle to the front of the linked list
-    if (handles) handles->previous = newHandle;
-    handles = newHandle;
+    Handle* newHandle = new Handle(value, this);
+    handles.PushFront(*newHandle);
 
     return newHandle;
 }
 
 
+/**
+ * Makes a shared pointer to a VM handle.
+ */
 std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
-    return std::shared_ptr<Handle>(MakeHandle(value), [](Handle* handle) {
+    auto deleter = [](Handle* handle) {
         // If the VM is still alive when we're accessing the handle,
         // we should unlink it from the handle linked list.
         if (handle->vm) {
@@ -504,7 +493,9 @@ std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
         else {
             delete handle;
         }
-    });
+    };
+
+    return std::shared_ptr<Handle>(MakeHandle(value), deleter);
 }
 
 
@@ -513,16 +504,7 @@ std::shared_ptr<Handle> VMCore::MakeSharedHandle(Value value) {
  * the GC collect the value.
  */
 void VMCore::ReleaseHandle(Handle* handle) {
-    if (handle->previous) {
-        handle->previous->next = handle->next;
-    } else {
-        handles = handle->next;
-    }
-
-    if (handle->next) {
-        handle->next->previous = handle->previous;
-    }
-
+    handles.Remove(*handle);
     delete handle;
 }
 
@@ -541,7 +523,7 @@ inline void VMCore::PushFrame(ObjClosure* closure, std::uint8_t argCount, std::u
 }
 
 
-NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
+CallSetup VMCore::ValidateArgs(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
     const ObjFunction::Arguments& parameters = closure->function->parameters;
 
     // Check arity ------------------------------
@@ -621,7 +603,7 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
     if (parameters.variadic && numVarargs == 0) numOmitted++;
 
     const Vector<std::size_t>& defaults = closure->function->defaults;
-    int startOffset = 0;
+    std::size_t startOffset = 0;
 
     /*
         The start offset of the function is determined by how many parameters
@@ -640,11 +622,16 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
         * --------- MARK DEFAULT (4 END)
         ... (rest of the function)
 
-        Then, we can choose a starting offset, and when that function starts and
+        This means that for as many we have omitted, there are that many default
+        markers, plus one to mark the end. If we can emit a max of four
+        arguments in the function, we'll have five default markers in the bytecode.
+
+        We can choose a starting offset, and when that function starts and
         goes through the prebody, those missing values will be filled in on the
         stack.
      */
     if (defaults.Count() > 0) {
+        LUG_ASSERT(static_cast<std::size_t>(numOmitted) + 1 > defaults.Count(), "invalid default arg table");
         startOffset = defaults[defaults.Count() - numOmitted - 1];
     }
 
@@ -665,6 +652,17 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
          */
         argCount = argCount - numVarargs + 1;
     }
+
+    return CallSetup{ argCount, startOffset };
+}
+
+
+NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount, std::uint8_t sharedMask) {
+    CallSetup setup = ValidateArgs(closure, argCount, sharedMask);
+    
+    argCount = setup.newArgc;
+    std::size_t bytecodeOffset = setup.bytecodeOffset;
+
     /*
         The -1 is to account for stack slot zero, which we use
         to hold the function object on the stack.
@@ -677,7 +675,7 @@ NO_INLINE void VMCore::PushFrameSlow(ObjClosure* closure, std::uint8_t argCount,
          GET_LOCAL(1) would now correctly get "required".
      */
     Value* slots = stack.top - argCount - 1;
-    stack.AddFrame(closure, slots, startOffset);
+    stack.AddFrame(closure, slots, bytecodeOffset);
 }
 
 
@@ -749,6 +747,9 @@ bool VMCore::CallValue(Value value, std::uint8_t argCount, std::uint8_t shared) 
 }
 
 
+/**
+ * Calls a special dunder value with the given arguments and shared mask.
+ */
 bool VMCore::CallDunder(Value dunder, std::initializer_list<Value> args, std::uint8_t shared) {
     stack.Push(dunder);
     for (const Value& arg : args) {
@@ -770,37 +771,63 @@ void VMCore::Call(ObjClosure* closure, std::uint8_t argCount, std::uint8_t share
 }
 
 
+/**
+ * Captures a local outside of a function as an `upvalue`.
+ * This function will create a new ObjUpvalue and add it
+ * to the openUpvalues linked list.
+ */
 ObjUpvalue* VMCore::CaptureUpvalue(Value* local) {
-    ObjUpvalue* previousUpvalue = nullptr;
-    ObjUpvalue* upvalue = openUpvalues;
+    /*
+        Starting from the head, we're going to iterate over the
+        upvalue linked list for two reasons:
+        * Check and see if there's already an upvalue that shares
+          our local
+        * Get the last upvalue whose location is either equal or
+          before our local's location on the stack.
+    */
+    ObjUpvalue* lastUpvalue = nullptr;
+    for (auto& upvalue : openUpvalues) {
+        /*
+            We can exit the loop early when we find an upvalue whose We found an upvalue 
+            whose local slot is below the one we’re looking for. Since the list is sorted, 
+            that means we’ve gone past the slot we are closing over, and thus there must 
+            not be an existing upvalue for it.
+        */
+        if (upvalue.location < local) break;
 
-    while (upvalue != nullptr && upvalue->location > local) {
-        previousUpvalue = upvalue;
-        upvalue = upvalue->next;
+        // Instead of creating a new upvalue, if we find an upvalue that already has our
+        // local, we just use that instead.
+        if (upvalue.location == local) return &upvalue;
+
+        // Otherwise, let's set the last upvalue.
+        lastUpvalue = &upvalue;
     }
 
-    if (upvalue != nullptr && upvalue->location == local) {
-        return upvalue;
-    }
-
+    // We will insert a new upvalue right after the last upvalue, if it exists.
+    // This is to keep the openUpvalues list ordered in location order.
     ObjUpvalue* createdUpvalue = ObjUpvalue::New(*this, local);
-    createdUpvalue->next = upvalue;
-    if (previousUpvalue == nullptr) {
-        openUpvalues = createdUpvalue;
-    } else {
-        previousUpvalue->next = createdUpvalue;
-    }
+    if (lastUpvalue) openUpvalues.InsertAfter(*lastUpvalue, *createdUpvalue);
+    else openUpvalues.PushFront(*createdUpvalue);
 
     return createdUpvalue;
 }
 
 
+/**
+ * This function will close any open upvalue it can find that 
+ * points to that given slot or any slot above it on the stack.
+ */
 void VMCore::CloseUpvalues(Value* last) {
-    while (openUpvalues != nullptr && openUpvalues->location >= last) {
-        ObjUpvalue* upvalue = openUpvalues;
-        upvalue->closed = *upvalue->location;
-        upvalue->location = &upvalue->closed;
-        openUpvalues = upvalue->next;
+    auto iterator = openUpvalues.begin();
+    while (iterator != openUpvalues.end()) {
+        ObjUpvalue& upvalue = *iterator;
+        ++iterator;
+
+        if (upvalue.location >= last) {
+            upvalue.closed = *upvalue.location;
+            upvalue.location = &upvalue.closed;
+            openUpvalues.Remove(upvalue);
+        }
     }
 }
 
@@ -898,6 +925,28 @@ void VMCore::Run() {
         if (CallDunder(__VA_ARGS__)) REFRESH_FRAME();                                   \
     } while (false)
 
+    #define CALL_TAIL(callee, argCount, shared)                                         \
+    do {                                                                                \
+        if (!callee.Is<ObjClosure>()) {                                                 \
+            CALL_VALUE(callee, argCount);                                               \
+            DISPATCH();                                                                 \
+        }                                                                               \
+                                                                                        \
+        ObjClosure* closure = callee.As<ObjClosure>();                                  \
+        CallSetup setup = ValidateArgs(closure, argCount, shared);                      \
+        argCount = setup.newArgc;                                                       \
+                                                                                        \
+        CloseUpvalues(frame->slots);                                                    \
+        frame->closure = closure;                                                       \
+                                                                                        \
+        for (int i = 0; i <= argCount; i++) {                                           \
+            frame->slots[i] = stack.Peek(argCount - i);                                 \
+        }                                                                               \
+                                                                                        \
+        stack.top = frame->slots + argCount + 1;                                        \
+        frame->ip = closure->function->chunk.bytecode.Data() + setup.bytecodeOffset;    \
+        module = frame->closure->module;                                                \
+    } while (false)
 
     // Dispatch table shenanigans -------------------
 #if LUG_DEBUG_TRACE_EXECUTION
@@ -1484,12 +1533,61 @@ void VMCore::Run() {
             
             DISPATCH();
         }
+
+        CASE(TAIL_CALL): {
+            /* 
+                Tail call optimization!
+                Say we have two functions, A and B, where the nested function B
+                is part of function A...
+
+                box A <- function(x, y)
+                    return B(1, 2)
+                end
+
+                and the stack currently looks like this at `return A()`:
+                [ <script> ][ <fn A> ][ x ][ y ][ <fn B> ][ 1 ][ 2 ]
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                              <fn A> Call Frame
+                                                  ^^^^^^    ^^^^^^
+                                                  closure    args
+
+                What we can realize is that instead of adding a new call frame
+                for B, what we can do is just overwrite the local variables for
+                A's call frame with B's variables.
+                
+                The stack, after tail call optimization will look like this:
+
+                [ <script> ][ <fn B> ][ 1 ][ 2 ]
+                              ^^^^^^^^^^^^^^^^
+                            technically <fn A>'s call frame, but we replaced
+                            everything with <fn B>'s args and closure
+            */ 
+
+            std::uint8_t argCount = READ_BYTE();
+            Value callee = stack.Peek(argCount); 
+            
+            CALL_TAIL(callee, argCount, 0);
+
+            DISPATCH();
+        }
+        
+        CASE(TAIL_CALL_SHARED): {
+            std::uint8_t argCount = READ_BYTE();
+            std::uint8_t sharedMask = READ_BYTE();
+            Value callee = stack.Peek(argCount); 
+            
+            CALL_TAIL(callee, argCount, sharedMask);
+
+            DISPATCH();
+        }
+
         
         CASE(CALL_SHARED): {
             std::uint8_t argCount = READ_BYTE();
             std::uint8_t shared = READ_BYTE();
+            Value& callee = stack.Peek(argCount);
 
-            CALL_VALUE(stack.Peek(argCount), argCount, shared);
+            CALL_VALUE(callee, argCount, shared);
             
             DISPATCH();
         }
@@ -1901,6 +1999,8 @@ void VMCore::Run() {
 
     #undef REFRESH_FRAME
     #undef CALL_VALUE
+    #undef CALL_DUNDER
+    #undef CALL_TAIL
 
     #undef BINARY_OP
 }

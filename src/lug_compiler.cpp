@@ -1113,14 +1113,14 @@ void Compiler::ContinueStatement() {
 void Compiler::ReturnStatement() {
     if (currentUnit->type == FunctionType::SCRIPT) {
         if (parser.IsAtEnd()) parser.Error("top-level module return statement must return a value");
-        Expression();
+        TailcallExpression();
         EmitByte(OpCode::RETURN);
 
         return;
     }
 
     if (!parser.Check(TokenType::END, TokenType::ELSEIF, TokenType::ELSE)) {
-        Expression();
+        TailcallExpression();
         EmitByte(OpCode::RETURN);
     } else {
         EmitReturn();
@@ -1270,6 +1270,35 @@ bool Compiler::StoredExpression() {
 }
 
 
+/**
+ * Parses an expression in which we want to apply tailcall optimization
+ * to. That is, if the last byte emitted is an OP_CALL, we'll replace it
+ * with an OP_TAIL_CALL. 
+ */
+void Compiler::TailcallExpression() {
+    Expression();
+    auto& bytecode = currentUnit->function->chunk.bytecode;
+
+    // At this point, we know that if the last byte in the bytecode stream
+    // is a call opcode, we know that the last expression parsed was a function
+    // call. It's time for tailcall optimization!
+    std::uint8_t& lastByte = bytecode[bytecode.Count() - 2];
+
+    // OP_CALL_SHARED is followed after with its shared mask. In this case,
+    // the second-to-last byte in the bytecode stream is a CALL_SHARED instruction.
+    // i.e. OP_CALL_SHARED 00100111
+    std::uint8_t& secondLastByte = bytecode[bytecode.Count() - 3];
+
+    /*
+        Tailcall optimization! In the VMCore side, instead of adding a new 
+        stack frame for function returns that directly return a function 
+        call, we can just reuse the old stack frame.
+    */
+    if (lastByte == OpCode::CALL) lastByte = OpCode::TAIL_CALL;
+    else if (secondLastByte == OpCode::CALL_SHARED) secondLastByte = OpCode::TAIL_CALL_SHARED;
+}
+
+
 void Compiler::MarkGetter() {
     lastGetExpr = CurrentChunk()->bytecode.Count();
 }
@@ -1312,7 +1341,6 @@ void Compiler::CallExpr(bool canAssign) {
         EmitBytes(OpCode::CALL_SHARED, arguments.arity);
         EmitByte(arguments.shared);
     }
-    
     
     isValidExprStmt = true;
 }
